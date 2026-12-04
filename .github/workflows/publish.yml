@@ -69,7 +69,8 @@ jobs:
         run: |
           url="https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY"
           if [ -n "$TAGS" ]; then
-            for t in $TAGS; do git tag "$t"; done
+            # -f is local only: the upstream checkout already has the tag
+            for t in $TAGS; do git tag -f "$t"; done
             git push --atomic "$url" $(printf 'refs/tags/%s ' $TAGS)
           else
             git push --force "$url" HEAD:refs/heads/dist
