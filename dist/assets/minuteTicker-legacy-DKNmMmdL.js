@@ -1,0 +1,1 @@
+(function(){System.register([`./index-legacy-BdTrzNs3.js`],function(e,t){var n;return{setters:[function(e){n=e.kn}],execute:function(){e(`t`,n({data(){return{everyMinute:new Date,minuteInterval:null}},mounted(){this.minuteInterval=setInterval(()=>{this.everyMinute=new Date},6e4)},beforeUnmount(){this.minuteInterval&&clearInterval(this.minuteInterval)}}))}}})})();

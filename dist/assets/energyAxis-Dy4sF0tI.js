@@ -1,0 +1,1 @@
+import{M as e}from"./index-D1u0k9j1.js";function t(e){if(e<=0)return 0;let t=10**Math.floor(Math.log10(e)),n=e/t;return(n<=1?1:n<=2?2:n<=3?3:n<=4?4:n<=6?6:n<=8?8:10)*t}function n(e){let n=e<1e3,r=n?Math.max(t(e),1e3):t(e);return{small:n,digits:+(!n&&r<=3e3),limit:r}}function r(t){let{small:r,digits:i,limit:a}=n(t);return{unit:r?e.W:e.KW,digits:i,limit:a}}export{r as n,n as t};

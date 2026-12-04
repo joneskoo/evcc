@@ -1,0 +1,1 @@
+import{kn as e}from"./index-D1u0k9j1.js";var t=e({data(){return{everyMinute:new Date,minuteInterval:null}},mounted(){this.minuteInterval=setInterval(()=>{this.everyMinute=new Date},6e4)},beforeUnmount(){this.minuteInterval&&clearInterval(this.minuteInterval)}});export{t};
