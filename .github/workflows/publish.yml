@@ -1,0 +1,186 @@
+name: Publish evcc with built UI
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream evcc-io/evcc tag or branch (empty: latest release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: evcc-io/evcc
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve upstream ref
+        id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          ref="${INPUT_REF#refs/tags/}"
+          ref="${ref#refs/heads/}"
+          if [ -z "$ref" ]; then
+            ref=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+            echo "Latest upstream release: $ref"
+          fi
+          url="https://github.com/$UPSTREAM.git"
+          if git ls-remote --exit-code --tags "$url" "refs/tags/$ref" >/dev/null; then
+            kind=tag
+          elif git ls-remote --exit-code --heads "$url" "refs/heads/$ref" >/dev/null; then
+            kind=branch
+          else
+            echo "::error::'$ref' is neither a tag nor a branch in $UPSTREAM"
+            exit 1
+          fi
+
+          # Go needs a semver tag (vX.Y.Z); upstream tags have no "v" prefix
+          tags=""
+          if [ "$kind" = tag ]; then
+            tags="$ref"
+            case "$ref" in v*) ;; *) tags="$ref v$ref" ;; esac
+            for t in $tags; do
+              if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$t" >/dev/null; then
+                echo "::error::Tag '$t' already exists in $GITHUB_REPOSITORY. Refusing to overwrite. Delete it manually to republish."
+                exit 1
+              fi
+            done
+          fi
+          echo "Upstream $kind: $ref"
+          {
+            echo "ref=$ref"
+            echo "kind=$kind"
+            echo "tags=$tags"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout upstream
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.ref.outputs.ref }}
+          path: upstream
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+
+      # same toolchain setup as upstream .github/workflows/default.yml (ui job)
+      - uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version-file: upstream/.node-version
+          cache: true
+          cache-toolchain: true
+
+      # same steps as upstream's ui job, whose dist/ the release build consumes
+      - name: Build UI
+        working-directory: upstream
+        run: |
+          make install-ui
+          make ui
+          test -f dist/index.html
+
+      - name: Create orphan commit
+        id: commit
+        working-directory: upstream
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+          KIND: ${{ steps.ref.outputs.kind }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # index still holds the upstream tree: only add dist/, drop .github/
+          git checkout -q --orphan publish
+          git rm -r -q --cached --ignore-unmatch .github
+          git add -f dist
+          git commit -q -m "evcc $REF with built web UI" \
+            -m "Upstream: https://github.com/$UPSTREAM ($KIND $REF)" \
+            -m "Upstream-Commit: $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git log -1 --stat --format=%B | tail -n 3
+
+      # build from the published tree only, as the module proxy would serve it
+      - name: Export published tree
+        run: |
+          mkdir published
+          git -C upstream archive publish | tar -x -C published
+          test ! -e published/.github
+          grep -qx 'module github.com/evcc-io/evcc' published/go.mod
+
+      - name: Check go:embed patterns
+        run: |
+          set -euo pipefail
+          fmt='{{if .Error}}ERROR {{.ImportPath}}: {{.Error}}{{"\n"}}{{end}}{{range .EmbedFiles}}{{$.ImportPath}} {{.}}{{"\n"}}{{end}}'
+          embeds() {
+            (
+              cd "$1"
+              go list -e -f "$fmt" ./...
+              GOOS=linux GOARCH=arm64 go list -e -tags gokrazy -f "$fmt" ./...
+            ) | grep -v -e '^$' -e '/node_modules/' | sort -u
+          }
+          embeds upstream > workspace.txt
+          embeds published > published.txt
+          echo "Embedded files per package:"
+          awk '!/^ERROR/ {print $1}' published.txt | sort | uniq -c
+          echo "Embed patterns:"
+          (cd published && go list -e -f '{{range .EmbedPatterns}}{{$.ImportPath}}: {{.}}{{"\n"}}{{end}}' ./... | grep -v '^$')
+          fail=0
+          if grep '^ERROR' published.txt; then fail=1; fi
+          if ! diff -u workspace.txt published.txt; then
+            echo "::error::Embedded files differ between build workspace and published tree (generated file not committed?)"
+            fail=1
+          fi
+          grep -q '^github.com/evcc-io/evcc dist/index.html$' published.txt || { echo "::error::dist/index.html not embedded"; fail=1; }
+          exit $fail
+
+      - name: Verify gokrazy build
+        working-directory: published
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+        run: |
+          go build -tags gokrazy -o /tmp/evcc .
+          file /tmp/evcc
+
+      - name: Publish
+        working-directory: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ steps.ref.outputs.ref }}
+          KIND: ${{ steps.ref.outputs.kind }}
+          TAGS: ${{ steps.ref.outputs.tags }}
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git remote add target "https://github.com/$GITHUB_REPOSITORY.git"
+          push() { git -c http.extraheader="AUTHORIZATION: basic $auth" push target "$@"; }
+          if [ "$KIND" = tag ]; then
+            refspecs=()
+            for t in $TAGS; do
+              git tag -a "$t" -m "evcc $REF with built web UI (upstream $SHA)" publish
+              refspecs+=("refs/tags/$t:refs/tags/$t")
+            done
+            # no --force: an existing tag is rejected, never overwritten
+            push --atomic "${refspecs[@]}"
+            echo "Published tags: $TAGS" >> "$GITHUB_STEP_SUMMARY"
+          else
+            push --force publish:refs/heads/dist
+            echo "Published branch dist from $REF ($SHA)" >> "$GITHUB_STEP_SUMMARY"
+          fi
