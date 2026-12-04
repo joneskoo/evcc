@@ -70,6 +70,8 @@ jobs:
           repository: ${{ env.UPSTREAM }}
           ref: ${{ steps.ref.outputs.ref }}
           path: upstream
+          # full history: the published commit sits on top of upstream's
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-go@v7
@@ -92,7 +94,7 @@ jobs:
           make ui
           test -f dist/index.html
 
-      - name: Create orphan commit
+      - name: Create commit on top of upstream
         id: commit
         working-directory: upstream
         env:
@@ -103,15 +105,15 @@ jobs:
           sha=$(git rev-parse HEAD)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # index still holds the upstream tree: only add dist/, drop .github/
-          git checkout -q --orphan publish
-          git rm -r -q --cached --ignore-unmatch .github
+          # upstream history plus one commit: add dist/, drop .github/
+          git checkout -q -b publish
+          git rm -r -q --ignore-unmatch .github
           git add -f dist
           git commit -q -m "evcc $REF with built web UI" \
             -m "Upstream: https://github.com/$UPSTREAM ($KIND $REF)" \
             -m "Upstream-Commit: $sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          git log -1 --stat --format=%B | tail -n 3
+          git log -2 --format='%h %s'
 
       # build from the published tree only, as the module proxy would serve it
       - name: Export published tree
