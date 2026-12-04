@@ -43,12 +43,12 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # as upstream's ui job in .github/workflows/default.yml
-      - uses: voidzero-dev/setup-vp@v1
+      # as upstream's Dockerfile: npm ci brings vp, make ui builds dist/
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
 
-      - run: make install-ui ui
+      - run: npm ci && make ui
 
       - name: Commit
         run: |
