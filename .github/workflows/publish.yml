@@ -4,175 +4,73 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Upstream evcc-io/evcc tag or branch (empty: latest release)"
-        required: false
+        description: "Upstream tag or branch (empty: latest release)"
         default: ""
 
 permissions:
   contents: write
 
-concurrency:
-  group: publish
-  cancel-in-progress: false
-
-env:
-  UPSTREAM: evcc-io/evcc
-
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REF: ${{ inputs.ref }}
     steps:
-      - name: Resolve upstream ref
-        id: ref
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_REF: ${{ inputs.ref }}
+      - name: Resolve ref
         run: |
-          set -euo pipefail
-          ref="${INPUT_REF#refs/tags/}"
-          ref="${ref#refs/heads/}"
-          if [ -z "$ref" ]; then
-            ref=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
-            echo "Latest upstream release: $ref"
-          fi
-          url="https://github.com/$UPSTREAM.git"
-          if git ls-remote --exit-code --tags "$url" "refs/tags/$ref" >/dev/null; then
-            kind=tag
-          elif git ls-remote --exit-code --heads "$url" "refs/heads/$ref" >/dev/null; then
-            kind=branch
-          else
-            echo "::error::'$ref' is neither a tag nor a branch in $UPSTREAM"
-            exit 1
-          fi
-
-          # Go needs a semver tag (vX.Y.Z); upstream tags have no "v" prefix
-          tags=""
-          if [ "$kind" = tag ]; then
-            tags="$ref"
-            case "$ref" in v*) ;; *) tags="$ref v$ref" ;; esac
-            for t in $tags; do
-              if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$t" >/dev/null; then
-                echo "::error::Tag '$t' already exists in $GITHUB_REPOSITORY. Refusing to overwrite. Delete it manually to republish."
-                exit 1
+          REF=${REF:-$(gh api repos/evcc-io/evcc/releases/latest --jq .tag_name)}
+          if git ls-remote --exit-code https://github.com/evcc-io/evcc "refs/tags/$REF"; then
+            # Go needs the v prefix, upstream tags have none
+            TAGS="$REF v${REF#v}"
+            for t in $TAGS; do
+              if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$t" --silent 2>/dev/null; then
+                echo "::error::Tag $t already exists here, not overwriting"; exit 1
               fi
             done
           fi
-          echo "Upstream $kind: $ref"
-          {
-            echo "ref=$ref"
-            echo "kind=$kind"
-            echo "tags=$tags"
-          } >> "$GITHUB_OUTPUT"
+          echo "REF=$REF" >> "$GITHUB_ENV"
+          echo "TAGS=$TAGS" >> "$GITHUB_ENV"
 
-      - name: Checkout upstream
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          repository: ${{ env.UPSTREAM }}
-          ref: ${{ steps.ref.outputs.ref }}
-          path: upstream
-          # full history: the published commit sits on top of upstream's
+          repository: evcc-io/evcc
+          ref: ${{ env.REF }}
           fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
-          go-version-file: upstream/go.mod
-          cache-dependency-path: upstream/go.sum
+          go-version-file: go.mod
 
-      # same toolchain setup as upstream .github/workflows/default.yml (ui job)
+      # as upstream's ui job in .github/workflows/default.yml
       - uses: voidzero-dev/setup-vp@v1
         with:
-          node-version-file: upstream/.node-version
-          cache: true
-          cache-toolchain: true
+          node-version-file: .node-version
 
-      # same steps as upstream's ui job, whose dist/ the release build consumes
-      - name: Build UI
-        working-directory: upstream
-        run: |
-          make install-ui
-          make ui
-          test -f dist/index.html
+      - run: make install-ui ui
 
-      - name: Create commit on top of upstream
-        id: commit
-        working-directory: upstream
-        env:
-          REF: ${{ steps.ref.outputs.ref }}
-          KIND: ${{ steps.ref.outputs.kind }}
+      - name: Commit
         run: |
-          set -euo pipefail
-          sha=$(git rev-parse HEAD)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # upstream history plus one commit: add dist/, drop .github/
-          git checkout -q -b publish
-          git rm -r -q --ignore-unmatch .github
+          git rm -rq .github
           git add -f dist
-          git commit -q -m "evcc $REF with built web UI" \
-            -m "Upstream: https://github.com/$UPSTREAM ($KIND $REF)" \
-            -m "Upstream-Commit: $sha"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          git log -2 --format='%h %s'
+          git commit -qm "evcc $REF with built web UI" -m "Upstream-Commit: $(git rev-parse HEAD)"
 
-      # build from the published tree only, as the module proxy would serve it
-      - name: Export published tree
+      # drop everything not committed, then every //go:embed must still resolve
+      - name: Check go:embed
         run: |
-          mkdir published
-          git -C upstream archive publish | tar -x -C published
-          test ! -e published/.github
-          grep -qx 'module github.com/evcc-io/evcc' published/go.mod
+          git clean -fdxq
+          go list ./... > /dev/null
+          GOOS=linux GOARCH=arm64 go list -tags gokrazy ./... > /dev/null
 
-      - name: Check go:embed patterns
+      - name: Push
         run: |
-          set -euo pipefail
-          fmt='{{if .Error}}ERROR {{.ImportPath}}: {{.Error}}{{"\n"}}{{end}}{{range .EmbedFiles}}{{$.ImportPath}} {{.}}{{"\n"}}{{end}}'
-          embeds() {
-            (
-              cd "$1"
-              go list -e -f "$fmt" ./...
-              GOOS=linux GOARCH=arm64 go list -e -tags gokrazy -f "$fmt" ./...
-            ) | grep -v -e '^$' -e '/node_modules/' | sort -u
-          }
-          embeds upstream > workspace.txt
-          embeds published > published.txt
-          echo "Embedded files per package:"
-          awk '!/^ERROR/ {print $1}' published.txt | sort | uniq -c
-          echo "Embed patterns:"
-          (cd published && go list -e -f '{{range .EmbedPatterns}}{{$.ImportPath}}: {{.}}{{"\n"}}{{end}}' ./... | grep -v '^$')
-          fail=0
-          if grep '^ERROR' published.txt; then fail=1; fi
-          if ! diff -u workspace.txt published.txt; then
-            echo "::error::Embedded files differ between build workspace and published tree (generated file not committed?)"
-            fail=1
-          fi
-          grep -q '^github.com/evcc-io/evcc dist/index.html$' published.txt || { echo "::error::dist/index.html not embedded"; fail=1; }
-          exit $fail
-
-      - name: Publish
-        working-directory: upstream
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REF: ${{ steps.ref.outputs.ref }}
-          KIND: ${{ steps.ref.outputs.kind }}
-          TAGS: ${{ steps.ref.outputs.tags }}
-          SHA: ${{ steps.commit.outputs.sha }}
-        run: |
-          set -euo pipefail
-          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          echo "::add-mask::$auth"
-          git remote add target "https://github.com/$GITHUB_REPOSITORY.git"
-          push() { git -c http.extraheader="AUTHORIZATION: basic $auth" push target "$@"; }
-          if [ "$KIND" = tag ]; then
-            refspecs=()
-            for t in $TAGS; do
-              git tag -a "$t" -m "evcc $REF with built web UI (upstream $SHA)" publish
-              refspecs+=("refs/tags/$t:refs/tags/$t")
-            done
-            # no --force: an existing tag is rejected, never overwritten
-            push --atomic "${refspecs[@]}"
-            echo "Published tags: $TAGS" >> "$GITHUB_STEP_SUMMARY"
+          url="https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY"
+          if [ -n "$TAGS" ]; then
+            for t in $TAGS; do git tag "$t"; done
+            git push --atomic "$url" $(printf 'refs/tags/%s ' $TAGS)
           else
-            push --force publish:refs/heads/dist
-            echo "Published branch dist from $REF ($SHA)" >> "$GITHUB_STEP_SUMMARY"
+            git push --force "$url" HEAD:refs/heads/dist
           fi
