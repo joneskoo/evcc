@@ -48,7 +48,7 @@ jobs:
         with:
           node-version-file: .node-version
 
-      - run: npm ci && make ui
+      - run: npm ci && PATH="$PWD/node_modules/.bin:$PATH" make ui
 
       - name: Commit
         run: |
